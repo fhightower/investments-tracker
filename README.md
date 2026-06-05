@@ -1,6 +1,6 @@
-# Investment Journal
+# Investment Tracker
 
-A lightweight investment journaling app backed by SQLite (sql.js) with persistence to IndexedDB.
+A lightweight investment tracking app backed by SQLite (sql.js) with persistence to IndexedDB.
 
 ## Setup
 
@@ -13,13 +13,13 @@ Then open http://localhost:5173
 
 ## Features
 
-- **Per-investment journal**: Add investments by ticker, write dated journal entries
+- **Per-investment log**: Add investments by ticker, write dated entries
 - **Sentiment tracking**: Tag each entry as bullish / neutral / bearish
 - **Tags**: Comma-separated tags on each entry for categorization
 - **Status tracking**: Mark investments as watching / holding / sold / researching
 - **Search**: Full-text search across all entries, or within a single investment
 - **Filter**: Filter entries by sentiment
-- **Export**: Download your full journal as Markdown or JSON
+- **Export**: Download your full log as Markdown or JSON
 - **Persistent**: SQLite database persisted to IndexedDB (survives page reloads)
 - **Zero backend**: Everything runs in the browser
 
@@ -33,4 +33,4 @@ Then open http://localhost:5173
 ## Data Model
 
 **investments**: id, ticker, name, asset_type, status, created_at, updated_at
-**journal_entries**: id, investment_id, content, tags, sentiment, created_at
+**entries**: id, investment_id, content, tags, sentiment, created_at

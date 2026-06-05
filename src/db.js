@@ -1,14 +1,15 @@
 import initSqlJs from 'sql.js';
 
-const DB_NAME = 'investment_journal_db';
+const DB_NAME = 'investment_tracker_db';
+const OLD_DB_NAME = 'investment_journal_db';
 const DB_STORE = 'sqlitedb';
 
 let db = null;
 let SQL = null;
 
-async function loadFromIndexedDB() {
+async function loadFromIndexedDB(name = DB_NAME) {
   return new Promise((resolve) => {
-    const req = indexedDB.open(DB_NAME, 1);
+    const req = indexedDB.open(name, 1);
     req.onupgradeneeded = () => {
       req.result.createObjectStore(DB_STORE);
     };
@@ -46,11 +47,28 @@ export async function initDB() {
     locateFile: () => '/sql-wasm.wasm',
   });
 
-  const saved = await loadFromIndexedDB();
+  // load from new store, falling back to the legacy investment_journal_db store
+  let saved = await loadFromIndexedDB(DB_NAME);
+  if (!saved) saved = await loadFromIndexedDB(OLD_DB_NAME);
   if (saved) {
     db = new SQL.Database(new Uint8Array(saved));
   } else {
     db = new SQL.Database();
+  }
+
+  ensureSchema();
+  await persist();
+  return db;
+}
+
+// Create/migrate schema on the current `db`. Safe to call on a fresh db, a
+// persisted db, or a freshly-imported .db file (including legacy ones).
+function ensureSchema() {
+  // migrate: rename legacy journal_entries table to entries
+  const tbls = db.exec("SELECT name FROM sqlite_master WHERE type='table'");
+  const tableNames = tbls.length ? tbls[0].values.map((r) => r[0]) : [];
+  if (tableNames.includes('journal_entries') && !tableNames.includes('entries')) {
+    db.run('ALTER TABLE journal_entries RENAME TO entries');
   }
 
   db.run(`
@@ -66,7 +84,7 @@ export async function initDB() {
   `);
 
   db.run(`
-    CREATE TABLE IF NOT EXISTS journal_entries (
+    CREATE TABLE IF NOT EXISTS entries (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       investment_id INTEGER NOT NULL,
       content TEXT NOT NULL,
@@ -90,7 +108,7 @@ export async function initDB() {
     for (const [invId] of invRows[0].values) {
       const existing = db.exec("SELECT tags FROM investments WHERE id = ?", [invId]);
       const invTags = new Set((existing[0]?.values[0]?.[0] || '').split(',').map(t => t.trim()).filter(Boolean));
-      const entryRows = db.exec("SELECT tags FROM journal_entries WHERE investment_id = ? AND tags != ''", [invId]);
+      const entryRows = db.exec("SELECT tags FROM entries WHERE investment_id = ? AND tags != ''", [invId]);
       if (entryRows.length) {
         for (const [entryTags] of entryRows[0].values) {
           entryTags.split(',').map(t => t.trim()).filter(Boolean).forEach(t => invTags.add(t));
@@ -102,11 +120,8 @@ export async function initDB() {
     }
   }
 
-  db.run(`CREATE INDEX IF NOT EXISTS idx_entries_investment ON journal_entries(investment_id)`);
-  db.run(`CREATE INDEX IF NOT EXISTS idx_entries_created ON journal_entries(created_at)`);
-
-  await persist();
-  return db;
+  db.run(`CREATE INDEX IF NOT EXISTS idx_entries_investment ON entries(investment_id)`);
+  db.run(`CREATE INDEX IF NOT EXISTS idx_entries_created ON entries(created_at)`);
 }
 
 export async function persist() {
@@ -122,6 +137,7 @@ export function exportDB() {
 
 export async function importDB(buffer) {
   db = new SQL.Database(new Uint8Array(buffer));
+  ensureSchema();
   await persist();
 }
 
@@ -132,7 +148,7 @@ export function getInvestments() {
     SELECT i.*, COUNT(j.id) as entry_count,
            MAX(j.created_at) as last_entry_at
     FROM investments i
-    LEFT JOIN journal_entries j ON j.investment_id = i.id
+    LEFT JOIN entries j ON j.investment_id = i.id
     GROUP BY i.id
     ORDER BY i.updated_at DESC
   `);
@@ -190,13 +206,13 @@ export async function updateInvestmentTags(id, newTagsStr) {
 
   for (const tag of added) {
     db.run(
-      "INSERT INTO journal_entries (investment_id, content, tags, sentiment) VALUES (?, ?, '', 'neutral')",
+      "INSERT INTO entries (investment_id, content, tags, sentiment) VALUES (?, ?, '', 'neutral')",
       [id, `Added tag: ${tag}`]
     );
   }
   for (const tag of removed) {
     db.run(
-      "INSERT INTO journal_entries (investment_id, content, tags, sentiment) VALUES (?, ?, '', 'neutral')",
+      "INSERT INTO entries (investment_id, content, tags, sentiment) VALUES (?, ?, '', 'neutral')",
       [id, `Removed tag: ${tag}`]
     );
   }
@@ -208,15 +224,15 @@ export async function updateInvestmentTags(id, newTagsStr) {
 }
 
 export async function deleteInvestment(id) {
-  db.run('DELETE FROM journal_entries WHERE investment_id = ?', [id]);
+  db.run('DELETE FROM entries WHERE investment_id = ?', [id]);
   db.run('DELETE FROM investments WHERE id = ?', [id]);
   await persist();
 }
 
-// --- Journal Entry CRUD ---
+// --- Entry CRUD ---
 
 export function getEntries(investmentId, { search, tag, sentiment } = {}) {
-  let query = 'SELECT * FROM journal_entries WHERE investment_id = ?';
+  let query = 'SELECT * FROM entries WHERE investment_id = ?';
   const params = [investmentId];
 
   if (search) {
@@ -245,7 +261,7 @@ export function getEntries(investmentId, { search, tag, sentiment } = {}) {
 export function getAllEntries({ search } = {}) {
   let query = `
     SELECT j.*, i.ticker, i.name as investment_name
-    FROM journal_entries j
+    FROM entries j
     JOIN investments i ON i.id = j.investment_id
   `;
   const params = [];
@@ -263,7 +279,7 @@ export function getAllEntries({ search } = {}) {
 }
 
 export function getInvestmentIdsWithMatchingEntries(search) {
-  const stmt = db.prepare('SELECT DISTINCT investment_id FROM journal_entries WHERE content LIKE ?');
+  const stmt = db.prepare('SELECT DISTINCT investment_id FROM entries WHERE content LIKE ?');
   stmt.bind([`%${search}%`]);
   const ids = new Set();
   while (stmt.step()) ids.add(stmt.getAsObject().investment_id);
@@ -273,7 +289,7 @@ export function getInvestmentIdsWithMatchingEntries(search) {
 
 export async function addEntry(investmentId, content, tags = '', sentiment = 'neutral') {
   db.run(
-    'INSERT INTO journal_entries (investment_id, content, tags, sentiment) VALUES (?, ?, ?, ?)',
+    'INSERT INTO entries (investment_id, content, tags, sentiment) VALUES (?, ?, ?, ?)',
     [investmentId, content, tags, sentiment]
   );
   db.run("UPDATE investments SET updated_at = datetime('now') WHERE id = ?", [investmentId]);
@@ -281,12 +297,12 @@ export async function addEntry(investmentId, content, tags = '', sentiment = 'ne
 }
 
 export async function updateEntry(id, content, tags, sentiment) {
-  db.run('UPDATE journal_entries SET content = ?, tags = ?, sentiment = ? WHERE id = ?', [content, tags, sentiment, id]);
+  db.run('UPDATE entries SET content = ?, tags = ?, sentiment = ? WHERE id = ?', [content, tags, sentiment, id]);
   await persist();
 }
 
 export async function deleteEntry(id) {
-  db.run('DELETE FROM journal_entries WHERE id = ?', [id]);
+  db.run('DELETE FROM entries WHERE id = ?', [id]);
   await persist();
 }
 

@@ -388,7 +388,7 @@ function InvestmentDetail({ investmentId, onBack, onDeleted, onReload }) {
       </div>
 
       <div className="entries-list">
-        {entries.length === 0 && <p className="empty-state">No entries yet. Start journaling above.</p>}
+        {entries.length === 0 && <p className="empty-state">No entries yet. Start tracking above.</p>}
         {entries.map((e) => (
           <EntryCard key={e.id} entry={e} onDelete={() => handleDeleteEntry(e.id)}
             onSave={async (content, sentiment) => { await updateEntry(e.id, content, e.tags || '', sentiment); load(); onReload(); }} />
@@ -446,7 +446,7 @@ function Sidebar({ investments, selected, onSelect, onAdd, onReload, globalSearc
     const blob = new Blob([data], { type: 'application/x-sqlite3' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = 'investment-journal.db';
+    a.download = 'investments.db';
     a.click();
   };
 
@@ -466,7 +466,7 @@ function Sidebar({ investments, selected, onSelect, onAdd, onReload, globalSearc
   return (
     <aside className="sidebar">
       <div className="sidebar-header">
-        <h1>Journal</h1>
+        <h1>Tracker</h1>
         <div style={{ display: 'flex', gap: 4 }}>
           <button className="btn-icon" onClick={() => setShowExport(!showExport)} title="Backup">⇅</button>
           <button className="btn-add" onClick={() => setShowAdd(true)} title="Add investment">+</button>
@@ -597,7 +597,7 @@ export default function App() {
           ) : (
             <div className="welcome">
               <div className="welcome-inner">
-                <h2>Investment Journal</h2>
+                <h2>Investment Tracker</h2>
                 <p>Track your thesis, observations, and sentiment for every position in your portfolio.</p>
                 <p className="hint">Select an investment from the sidebar, or add a new one with <strong>+</strong></p>
               </div>
