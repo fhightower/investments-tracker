@@ -7,6 +7,9 @@ dist-ssr/
 
 # Local SQLite database (personal data — do not commit)
 *.db
+*.db.bak
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
 

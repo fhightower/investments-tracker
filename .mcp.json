@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "investment-tracker": {
+      "command": "node",
+      "args": ["/Users/floyd/code/investment-tracker/mcp/server.js"]
+    }
+  }
+}

@@ -1,319 +1,153 @@
-import initSqlJs from 'sql.js';
+// API client for the investment tracker server (server/).
+// The server owns the SQLite database; this module is fetch wrappers
+// plus a one-shot migration of legacy in-browser (IndexedDB) data.
 
 const DB_NAME = 'investment_tracker_db';
 const OLD_DB_NAME = 'investment_journal_db';
 const DB_STORE = 'sqlitedb';
 
-let db = null;
-let SQL = null;
+async function api(method, path, body) {
+  const res = await fetch(path, {
+    method,
+    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  if (res.status === 204) return null;
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(json.error || `API error ${res.status}`);
+  return json;
+}
 
-async function loadFromIndexedDB(name = DB_NAME) {
+// --- Legacy IndexedDB migration ---
+
+async function loadFromIndexedDB(name) {
   return new Promise((resolve) => {
     const req = indexedDB.open(name, 1);
     req.onupgradeneeded = () => {
       req.result.createObjectStore(DB_STORE);
     };
     req.onsuccess = () => {
-      const tx = req.result.transaction(DB_STORE, 'readonly');
-      const store = tx.objectStore(DB_STORE);
-      const get = store.get('db');
-      get.onsuccess = () => {
-        resolve(get.result || null);
-      };
-      get.onerror = () => resolve(null);
+      try {
+        const tx = req.result.transaction(DB_STORE, 'readonly');
+        const get = tx.objectStore(DB_STORE).get('db');
+        get.onsuccess = () => resolve(get.result || null);
+        get.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
     };
     req.onerror = () => resolve(null);
   });
 }
 
-async function saveToIndexedDB(data) {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1);
-    req.onupgradeneeded = () => {
-      req.result.createObjectStore(DB_STORE);
-    };
-    req.onsuccess = () => {
-      const tx = req.result.transaction(DB_STORE, 'readwrite');
-      const store = tx.objectStore(DB_STORE);
-      store.put(data, 'db');
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    };
+async function migrateLegacyDataIfNeeded() {
+  const status = await api('GET', '/api/status');
+  if (status.investments > 0) return;
+  let saved = await loadFromIndexedDB(DB_NAME);
+  if (!saved) saved = await loadFromIndexedDB(OLD_DB_NAME);
+  if (!saved) return;
+  const res = await fetch('/api/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: saved,
   });
+  if (res.ok) {
+    console.log('Migrated legacy in-browser database to the server.');
+  } else {
+    console.warn('Legacy database migration failed:', (await res.json()).error);
+  }
 }
 
 export async function initDB() {
-  SQL = await initSqlJs({
-    locateFile: () => '/sql-wasm.wasm',
-  });
-
-  // load from new store, falling back to the legacy investment_journal_db store
-  let saved = await loadFromIndexedDB(DB_NAME);
-  if (!saved) saved = await loadFromIndexedDB(OLD_DB_NAME);
-  if (saved) {
-    db = new SQL.Database(new Uint8Array(saved));
-  } else {
-    db = new SQL.Database();
-  }
-
-  ensureSchema();
-  await persist();
-  return db;
+  await migrateLegacyDataIfNeeded();
 }
 
-// Create/migrate schema on the current `db`. Safe to call on a fresh db, a
-// persisted db, or a freshly-imported .db file (including legacy ones).
-function ensureSchema() {
-  // migrate: rename legacy journal_entries table to entries
-  const tbls = db.exec("SELECT name FROM sqlite_master WHERE type='table'");
-  const tableNames = tbls.length ? tbls[0].values.map((r) => r[0]) : [];
-  if (tableNames.includes('journal_entries') && !tableNames.includes('entries')) {
-    db.run('ALTER TABLE journal_entries RENAME TO entries');
-  }
-
-  db.run(`
-    CREATE TABLE IF NOT EXISTS investments (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      ticker TEXT NOT NULL UNIQUE,
-      name TEXT,
-      asset_type TEXT DEFAULT 'stock',
-      status TEXT DEFAULT 'watching',
-      created_at TEXT DEFAULT (datetime('now')),
-      updated_at TEXT DEFAULT (datetime('now'))
-    )
-  `);
-
-  db.run(`
-    CREATE TABLE IF NOT EXISTS entries (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      investment_id INTEGER NOT NULL,
-      content TEXT NOT NULL,
-      tags TEXT DEFAULT '',
-      sentiment TEXT DEFAULT 'neutral',
-      created_at TEXT DEFAULT (datetime('now')),
-      FOREIGN KEY (investment_id) REFERENCES investments(id) ON DELETE CASCADE
-    )
-  `);
-
-  // migrate: add tags column to investments if missing
-  const cols = db.exec("PRAGMA table_info(investments)");
-  const hasTagsCol = cols[0]?.values.some((row) => row[1] === 'tags');
-  if (!hasTagsCol) {
-    db.run("ALTER TABLE investments ADD COLUMN tags TEXT DEFAULT ''");
-  }
-
-  // migrate: copy entry-level tags up to their parent investments
-  const invRows = db.exec("SELECT id FROM investments");
-  if (invRows.length) {
-    for (const [invId] of invRows[0].values) {
-      const existing = db.exec("SELECT tags FROM investments WHERE id = ?", [invId]);
-      const invTags = new Set((existing[0]?.values[0]?.[0] || '').split(',').map(t => t.trim()).filter(Boolean));
-      const entryRows = db.exec("SELECT tags FROM entries WHERE investment_id = ? AND tags != ''", [invId]);
-      if (entryRows.length) {
-        for (const [entryTags] of entryRows[0].values) {
-          entryTags.split(',').map(t => t.trim()).filter(Boolean).forEach(t => invTags.add(t));
-        }
-      }
-      if (invTags.size > 0) {
-        db.run("UPDATE investments SET tags = ? WHERE id = ?", [[...invTags].join(', '), invId]);
-      }
-    }
-  }
-
-  db.run(`CREATE INDEX IF NOT EXISTS idx_entries_investment ON entries(investment_id)`);
-  db.run(`CREATE INDEX IF NOT EXISTS idx_entries_created ON entries(created_at)`);
-}
-
-export async function persist() {
-  if (!db) return;
-  const data = db.export();
-  await saveToIndexedDB(data.buffer);
-}
-
-export function exportDB() {
-  if (!db) return null;
-  return db.export();
-}
-
-export async function importDB(buffer) {
-  db = new SQL.Database(new Uint8Array(buffer));
-  ensureSchema();
-  await persist();
-}
-
-// --- Investment CRUD ---
+// --- Investments ---
 
 export function getInvestments() {
-  const stmt = db.prepare(`
-    SELECT i.*, COUNT(j.id) as entry_count,
-           MAX(j.created_at) as last_entry_at
-    FROM investments i
-    LEFT JOIN entries j ON j.investment_id = i.id
-    GROUP BY i.id
-    ORDER BY i.updated_at DESC
-  `);
-  const results = [];
-  while (stmt.step()) results.push(stmt.getAsObject());
-  stmt.free();
-  return results;
+  return api('GET', '/api/investments');
 }
 
-export function getInvestment(id) {
-  const stmt = db.prepare('SELECT * FROM investments WHERE id = ?');
-  stmt.bind([id]);
-  let result = null;
-  if (stmt.step()) result = stmt.getAsObject();
-  stmt.free();
-  return result;
+export async function getInvestment(id) {
+  try {
+    return await api('GET', `/api/investments/${id}`);
+  } catch {
+    return null;
+  }
 }
 
 export async function addInvestment(ticker, name, assetType = 'stock', status = 'watching') {
-  db.run(
-    'INSERT INTO investments (ticker, name, asset_type, status) VALUES (?, ?, ?, ?)',
-    [ticker.toUpperCase().trim(), name || null, assetType, status]
-  );
-  await persist();
-  return db.exec('SELECT last_insert_rowid() as id')[0].values[0][0];
+  const inv = await api('POST', '/api/investments', {
+    ticker, name: name || null, asset_type: assetType, status,
+  });
+  return inv.id;
 }
 
-const INVESTMENT_COLUMNS = new Set(['ticker', 'name', 'asset_type', 'status', 'tags']);
-
-export async function updateInvestment(id, fields) {
-  const sets = [];
-  const vals = [];
-  for (const [k, v] of Object.entries(fields)) {
-    if (!INVESTMENT_COLUMNS.has(k)) continue;
-    sets.push(`${k} = ?`);
-    vals.push(v);
-  }
-  if (sets.length === 0) return;
-  sets.push("updated_at = datetime('now')");
-  vals.push(id);
-  db.run(`UPDATE investments SET ${sets.join(', ')} WHERE id = ?`, vals);
-  await persist();
+export function updateInvestment(id, fields) {
+  return api('PATCH', `/api/investments/${id}`, fields);
 }
 
-export async function updateInvestmentTags(id, newTagsStr) {
-  const inv = getInvestment(id);
-  if (!inv) return;
-  const oldTags = new Set((inv.tags || '').split(',').map((t) => t.trim()).filter(Boolean));
-  const newTags = new Set(newTagsStr.split(',').map((t) => t.trim()).filter(Boolean));
-
-  const added = [...newTags].filter((t) => !oldTags.has(t));
-  const removed = [...oldTags].filter((t) => !newTags.has(t));
-
-  db.run('UPDATE investments SET tags = ? WHERE id = ?', [[...newTags].join(', '), id]);
-
-  for (const tag of added) {
-    db.run(
-      "INSERT INTO entries (investment_id, content, tags, sentiment) VALUES (?, ?, '', 'neutral')",
-      [id, `Added tag: ${tag}`]
-    );
-  }
-  for (const tag of removed) {
-    db.run(
-      "INSERT INTO entries (investment_id, content, tags, sentiment) VALUES (?, ?, '', 'neutral')",
-      [id, `Removed tag: ${tag}`]
-    );
-  }
-
-  if (added.length || removed.length) {
-    db.run("UPDATE investments SET updated_at = datetime('now') WHERE id = ?", [id]);
-  }
-  await persist();
+export function updateInvestmentTags(id, newTagsStr) {
+  return api('PATCH', `/api/investments/${id}`, { tags: newTagsStr });
 }
 
-export async function deleteInvestment(id) {
-  db.run('DELETE FROM entries WHERE investment_id = ?', [id]);
-  db.run('DELETE FROM investments WHERE id = ?', [id]);
-  await persist();
+export function deleteInvestment(id) {
+  return api('DELETE', `/api/investments/${id}`);
 }
 
-// --- Entry CRUD ---
+// --- Entries ---
 
 export function getEntries(investmentId, { search, tag, sentiment } = {}) {
-  let query = 'SELECT * FROM entries WHERE investment_id = ?';
-  const params = [investmentId];
-
-  if (search) {
-    query += ' AND (content LIKE ? OR tags LIKE ?)';
-    params.push(`%${search}%`, `%${search}%`);
-  }
-  if (tag) {
-    query += ' AND ("," || tags || ",") LIKE ?';
-    params.push(`%,${tag},%`);
-  }
-  if (sentiment && sentiment !== 'all') {
-    query += ' AND sentiment = ?';
-    params.push(sentiment);
-  }
-
-  query += ' ORDER BY created_at DESC';
-
-  const stmt = db.prepare(query);
-  stmt.bind(params);
-  const results = [];
-  while (stmt.step()) results.push(stmt.getAsObject());
-  stmt.free();
-  return results;
+  const params = new URLSearchParams();
+  if (search) params.set('search', search);
+  if (tag) params.set('tag', tag);
+  if (sentiment && sentiment !== 'all') params.set('sentiment', sentiment);
+  const qs = params.toString();
+  return api('GET', `/api/investments/${investmentId}/entries${qs ? `?${qs}` : ''}`);
 }
 
 export function getAllEntries({ search } = {}) {
-  let query = `
-    SELECT j.*, i.ticker, i.name as investment_name
-    FROM entries j
-    JOIN investments i ON i.id = j.investment_id
-  `;
-  const params = [];
-  if (search) {
-    query += ' WHERE (j.content LIKE ? OR i.ticker LIKE ? OR i.name LIKE ? OR i.tags LIKE ?)';
-    params.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
-  }
-  query += ' ORDER BY j.created_at DESC LIMIT 50';
-  const stmt = db.prepare(query);
-  if (params.length) stmt.bind(params);
-  const results = [];
-  while (stmt.step()) results.push(stmt.getAsObject());
-  stmt.free();
-  return results;
+  const qs = search ? `?search=${encodeURIComponent(search)}` : '';
+  return api('GET', `/api/entries${qs}`);
 }
 
-export function getInvestmentIdsWithMatchingEntries(search) {
-  const stmt = db.prepare('SELECT DISTINCT investment_id FROM entries WHERE content LIKE ?');
-  stmt.bind([`%${search}%`]);
-  const ids = new Set();
-  while (stmt.step()) ids.add(stmt.getAsObject().investment_id);
-  stmt.free();
-  return ids;
+export async function getInvestmentIdsWithMatchingEntries(search) {
+  const ids = await api('GET', `/api/entries/matching-investments?search=${encodeURIComponent(search)}`);
+  return new Set(ids);
 }
 
-export async function addEntry(investmentId, content, tags = '', sentiment = 'neutral') {
-  db.run(
-    'INSERT INTO entries (investment_id, content, tags, sentiment) VALUES (?, ?, ?, ?)',
-    [investmentId, content, tags, sentiment]
-  );
-  db.run("UPDATE investments SET updated_at = datetime('now') WHERE id = ?", [investmentId]);
-  await persist();
+export function addEntry(investmentId, content, tags = '', sentiment = 'neutral') {
+  return api('POST', `/api/investments/${investmentId}/entries`, { content, tags, sentiment });
 }
 
-export async function updateEntry(id, content, tags, sentiment) {
-  db.run('UPDATE entries SET content = ?, tags = ?, sentiment = ? WHERE id = ?', [content, tags, sentiment, id]);
-  await persist();
+export function updateEntry(id, content, tags, sentiment) {
+  return api('PATCH', `/api/entries/${id}`, { content, tags, sentiment });
 }
 
-export async function deleteEntry(id) {
-  db.run('DELETE FROM entries WHERE id = ?', [id]);
-  await persist();
+export function deleteEntry(id) {
+  return api('DELETE', `/api/entries/${id}`);
 }
 
 export function getAllTags() {
-  const tagSet = new Set();
-  const stmt = db.prepare("SELECT tags FROM investments WHERE tags != ''");
-  while (stmt.step()) {
-    const row = stmt.getAsObject();
-    row.tags.split(',').map((t) => t.trim()).filter(Boolean).forEach((t) => tagSet.add(t));
-  }
-  stmt.free();
-  return [...tagSet].sort();
+  return api('GET', '/api/tags');
 }
 
+// --- Backup / restore ---
+
+export async function exportDB() {
+  const res = await fetch('/api/export');
+  if (!res.ok) return null;
+  return res.arrayBuffer();
+}
+
+export async function importDB(buffer) {
+  const res = await fetch('/api/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: buffer,
+  });
+  if (!res.ok) {
+    const json = await res.json().catch(() => ({}));
+    throw new Error(json.error || 'Import failed');
+  }
+}

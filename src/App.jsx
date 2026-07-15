@@ -105,10 +105,10 @@ function TagInput({ value, onChange }) {
     return parts[parts.length - 1].trim().toLowerCase();
   };
 
-  const updateSuggestions = (val) => {
+  const updateSuggestions = async (val) => {
     const token = val.split(',').pop().trim().toLowerCase();
     if (token.length > 0) {
-      const allTags = getAllTags();
+      const allTags = await getAllTags();
       const existing = new Set(val.split(',').slice(0, -1).map((t) => t.trim().toLowerCase()));
       const matches = allTags.filter((t) => t.toLowerCase().includes(token) && !existing.has(t.toLowerCase()));
       setSuggestions(matches);
@@ -303,13 +303,13 @@ function InvestmentDetail({ investmentId, onBack, onDeleted, onReload }) {
   const [filterSentiment, setFilterSentiment] = useState('all');
   const [editing, setEditing] = useState(false);
 
-  const load = useCallback(() => {
-    const i = getInvestment(investmentId);
+  const load = useCallback(async () => {
+    const i = await getInvestment(investmentId);
     setInv(i);
-    if (i) setEntries(getEntries(investmentId, { search, sentiment: filterSentiment }));
+    if (i) setEntries(await getEntries(investmentId, { search, sentiment: filterSentiment }));
   }, [investmentId, search, filterSentiment]);
 
-  useEffect(load, [load]);
+  useEffect(() => { load(); }, [load]);
   if (!inv) return null;
 
   const handleStatusChange = async (s) => {
@@ -421,8 +421,19 @@ function Sidebar({ investments, selected, onSelect, onAdd, onReload, globalSearc
   const [filterType, setFilterType] = useState('all');
   const [sortKey, setSortKey] = useState('recent');
   const fileInputRef = useRef();
+  const [entryMatchIds, setEntryMatchIds] = useState(new Set());
 
-  const entryMatchIds = globalSearch ? getInvestmentIdsWithMatchingEntries(globalSearch) : new Set();
+  useEffect(() => {
+    let cancelled = false;
+    if (!globalSearch) {
+      setEntryMatchIds(new Set());
+      return;
+    }
+    getInvestmentIdsWithMatchingEntries(globalSearch).then((ids) => {
+      if (!cancelled) setEntryMatchIds(ids);
+    });
+    return () => { cancelled = true; };
+  }, [globalSearch]);
 
   const filtered = sortInvestments(
     investments.filter((inv) => {
@@ -440,8 +451,8 @@ function Sidebar({ investments, selected, onSelect, onAdd, onReload, globalSearc
 
   const activeTypes = [...new Set(investments.map((inv) => inv.asset_type))];
 
-  const downloadDB = () => {
-    const data = exportDB();
+  const downloadDB = async () => {
+    const data = await exportDB();
     if (!data) return;
     const blob = new Blob([data], { type: 'application/x-sqlite3' });
     const a = document.createElement('a');
@@ -540,13 +551,18 @@ function Sidebar({ investments, selected, onSelect, onAdd, onReload, globalSearc
 
 export default function App() {
   const [ready, setReady] = useState(false);
+  const [loadError, setLoadError] = useState(null);
   const [investments, setInvestments] = useState([]);
   const [selected, setSelected] = useState(null);
   const [globalSearch, setGlobalSearch] = useState('');
 
-  useEffect(() => { initDB().then(() => { setReady(true); reload(); }); }, []);
+  useEffect(() => {
+    initDB()
+      .then(() => { setReady(true); reload(); })
+      .catch(() => setLoadError('Cannot reach the API server. Start it with `npm run server` (or `npm run dev`).'));
+  }, []);
 
-  const reload = () => setInvestments(getInvestments());
+  const reload = async () => setInvestments(await getInvestments());
 
   const lookupName = async (id, ticker) => {
     try {
@@ -570,7 +586,7 @@ export default function App() {
   if (!ready) return (
     <>
       <style>{CSS}</style>
-      <div className="loading">Loading database…</div>
+      <div className="loading">{loadError || 'Loading database…'}</div>
     </>
   );
 
